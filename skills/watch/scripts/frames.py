@@ -17,6 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from download import youtube_storyboard_url
 from runtime import configure_stdio, run_text, diagnostic
 
 
@@ -681,6 +682,150 @@ def extract_keyframes(
         "selected_count": len(selected),
         "fallback": False,
     }
+
+
+
+def _storyboard_level(storyboard) -> dict:
+    """Validate and normalize the selected YouTube storyboard level."""
+    if not isinstance(storyboard, dict) or not isinstance(storyboard.get("base_url"), str):
+        raise SystemExit("YouTube storyboard preview data is invalid.")
+    level = storyboard.get("level")
+    if not isinstance(level, dict):
+        raise SystemExit("YouTube storyboard preview data is invalid.")
+    try:
+        parsed = {key: int(level[key]) for key in
+                  ("level", "width", "height", "frame_count", "columns", "rows", "interval_ms")}
+        parsed["name"], parsed["sigh"] = str(level["name"]), str(level["sigh"])
+    except (KeyError, TypeError, ValueError):
+        raise SystemExit("YouTube storyboard preview data is invalid.") from None
+    if (not storyboard["base_url"].startswith("https://i.ytimg.com/")
+            or min(parsed[k] for k in ("width", "height", "columns", "rows", "frame_count", "interval_ms")) <= 0):
+        raise SystemExit("YouTube storyboard preview data is invalid.")
+    return parsed
+
+
+def _extract_storyboard_picks(picks, out_dir: Path, storyboard: dict, level: dict, fetch_sheet,
+                              resolution: int, *, prefix: str, reason: str):
+    """Crop selected grid tiles out of storyboard sheets, one ffmpeg run per sheet."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for existing in out_dir.glob(f"{prefix}_*.jpg"):
+        existing.unlink()
+    cols, rows = level["columns"], level["rows"]
+    width, height = level["width"], level["height"]
+    per_sheet = cols * rows
+    outputs = {}
+    by_sheet: dict[int, list[tuple[int, dict, Path]]] = {}
+    for number, pick in enumerate(picks):
+        out_path = out_dir / f"{prefix}_{number:04d}.jpg"
+        outputs[number] = out_path
+        by_sheet.setdefault(pick["index"] // per_sheet, []).append((number, pick, out_path))
+    scale = _scale_filter(resolution)
+    for sheet_index in sorted(by_sheet):
+        url = youtube_storyboard_url({"base_url": storyboard["base_url"], "level": level}, sheet_index)
+        try:
+            data = fetch_sheet(url)
+        except OSError as exc:
+            raise SystemExit(f"YouTube storyboard download failed: {type(exc).__name__}") from None
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise SystemExit("YouTube returned an empty storyboard image.")
+        sheet_path = out_dir / f"storyboard_{level['level']}_{sheet_index}.webp"
+        sheet_path.write_bytes(bytes(data))
+        group = by_sheet[sheet_index]
+        branches = []
+        for j, (_, pick, _) in enumerate(group):
+            tile = pick["index"] % per_sheet
+            x, y = (tile % cols) * width, (tile // cols) * height
+            branches.append(f"[s{j}]format=rgb24,crop={width}:{height}:{x}:{y}:exact=1,{scale}[v{j}]")
+        if len(group) == 1:
+            graph = branches[0].replace("[s0]", "[0:v]", 1)
+        else:
+            graph = (f"[0:v]split={len(group)}" + "".join(f"[s{j}]" for j in range(len(group)))
+                     + ";" + ";".join(branches))
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(sheet_path),
+               "-filter_complex", graph]
+        for j, (_, _, out_path) in enumerate(group):
+            cmd += ["-map", f"[v{j}]", "-frames:v", "1", "-q:v", "3", str(out_path)]
+        result = run_text(cmd)
+        if result.returncode != 0 or any(not out_path.is_file() for _, _, out_path in group):
+            raise SystemExit(f"ffmpeg storyboard extraction failed: {diagnostic(result.stderr)}")
+    frames = []
+    for number, pick in enumerate(picks):
+        frame = {"index": number, "timestamp_seconds": round(float(pick["timestamp_seconds"]), 6),
+                 "path": str(outputs[number]), "reason": reason}
+        if "requested_timestamp_seconds" in pick:
+            frame["requested_timestamp_seconds"] = round(float(pick["requested_timestamp_seconds"]), 6)
+        frames.append(frame)
+    return frames
+
+
+def extract_storyboard(storyboard: dict, out_dir: Path, *, fetch_sheet, resolution: int = 512,
+                       max_frames: int | None = 100, start_seconds: float | None = None,
+                       end_seconds: float | None = None, duration_seconds: float | None = None,
+                       timestamps: list[float] | None = None, only_timestamps: bool = False,
+                       dedup: bool = True):
+    """Extract YouTube storyboard tiles as timestamped preview frames.
+
+    Storyboards are low-resolution public previews (about one frame per second
+    for Shorts, less often for long videos) and carry no audio. Times are the
+    grid's nominal times (index * interval), not exact source frames.
+    """
+    validate_controls(resolution, max_frames, start_seconds, end_seconds)
+    if shutil.which("ffmpeg") is None:
+        raise SystemExit("ffmpeg is not installed. Install with: brew install ffmpeg")
+    level = _storyboard_level(storyboard)
+    step = level["interval_ms"] / 1000.0
+    duration = duration_seconds if isinstance(duration_seconds, (int, float)) and duration_seconds > 0 else None
+    grid = []
+    for idx in range(level["frame_count"]):
+        t = round(idx * step, 6)
+        if duration is not None and t >= duration:
+            break
+        grid.append((idx, t))
+    lo = start_seconds or 0.0
+    hi = end_seconds
+    in_range = [(idx, t) for idx, t in grid if t >= lo and (hi is None or t < hi)]
+    base_meta = {"engine": "youtube-storyboard", "fallback": True, "interval_seconds": step,
+                 "tile_width": level["width"], "tile_height": level["height"],
+                 "columns": level["columns"], "rows": level["rows"]}
+
+    if only_timestamps:
+        cues = sorted(set(float(t) for t in (timestamps or [])))
+        window_hi = min(hi if hi is not None else float("inf"),
+                        duration if duration is not None else float("inf"))
+        in_window = [cue for cue in cues if lo <= cue <= window_hi]
+        dropped = len(cues) - len(in_window)
+        if not in_window or not in_range:
+            raise SystemExit("No requested timestamps fall within the storyboard preview range.")
+        picks_by_index = {}
+        for cue in in_window:
+            idx, t = min(in_range, key=lambda pair: (abs(pair[1] - cue), pair[0]))
+            picks_by_index.setdefault(idx, {"index": idx, "timestamp_seconds": t,
+                                            "requested_timestamp_seconds": cue})
+        picks = [picks_by_index[idx] for idx in sorted(picks_by_index)]
+        if max_frames is not None and len(picks) > max_frames:
+            picks = [picks[i] for i in _even_indices(len(picks), max_frames)]
+        cue_frames = _extract_storyboard_picks(
+            picks, out_dir, storyboard, level, fetch_sheet, resolution, prefix="cue", reason="transcript-cue")
+        return [], cue_frames, {**base_meta, "candidate_count": len(cues), "selected_count": len(cue_frames),
+                                "deduped_count": 0, "dropped_out_of_window": dropped,
+                                "budget_frames": len(cue_frames)}
+
+    if not in_range:
+        raise SystemExit("No storyboard preview frames fall within the requested range.")
+    candidate_count = len(in_range)
+    chosen = in_range
+    if max_frames is not None and len(chosen) > max_frames:
+        chosen = [chosen[i] for i in _even_indices(len(chosen), max_frames)]
+    picks = [{"index": idx, "timestamp_seconds": t} for idx, t in chosen]
+    frames = _extract_storyboard_picks(
+        picks, out_dir, storyboard, level, fetch_sheet, resolution, prefix="frame", reason="storyboard")
+    n_dropped = 0
+    if dedup:
+        frames, n_dropped = dedupe_perceptual(frames)
+        for i, frame in enumerate(frames):
+            frame["index"] = i
+    return frames, [], {**base_meta, "candidate_count": candidate_count, "selected_count": len(frames),
+                        "deduped_count": n_dropped, "budget_frames": len(picks)}
 
 
 if __name__ == "__main__":

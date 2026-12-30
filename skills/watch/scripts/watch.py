@@ -19,8 +19,8 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from config import ConfigError, frame_cap, get_config, load_gemini_key, resolve_engine  # noqa: E402
 import gemini  # noqa: E402
-from download import download, fetch_captions, is_url, auth_args  # noqa: E402
-from frames import MAX_FPS, auto_fps, auto_fps_focus, extract_at_timestamps, extract_keyframes, extract_scene_or_uniform, format_time, get_metadata, merge_frames, parse_time, parse_timestamps, validate_controls  # noqa: E402
+from download import auth_args, download, fetch_captions, fetch_youtube_preview, fetch_youtube_storyboard_sheet, is_url, youtube_video_id  # noqa: E402
+from frames import MAX_FPS, auto_fps, auto_fps_focus, extract_at_timestamps, extract_keyframes, extract_scene_or_uniform, extract_storyboard, format_time, get_metadata, merge_frames, parse_time, parse_timestamps, validate_controls  # noqa: E402
 from transcribe import filter_range, format_transcript, parse_vtt  # noqa: E402
 from whisper import load_api_key, transcribe_video  # noqa: E402
 from runtime import configure_stdio  # noqa: E402
@@ -28,6 +28,14 @@ from runtime import configure_stdio  # noqa: E402
 
 LOCAL_ONLY_FLAGS = (("--detail", "detail"), ("--fps", "fps"), ("--max-frames", "max_frames"),
                     ("--timestamps", "timestamps"), ("--whisper", "whisper"), ("--sub-lang", "sub_lang"))
+
+
+def _caption_evidence(path: str, track: dict):
+    """Parse one selected caption track into (segments, available, source label)."""
+    segments = parse_vtt(path)
+    source = (f"captions ({track.get('language', 'unknown')}, "
+              f"{track.get('kind', 'unknown')}, {track.get('provenance', 'unknown')})")
+    return segments, bool(segments), source
 
 
 def run_gemini(args, config, key, start_sec, end_sec, auth) -> int:
@@ -186,11 +194,8 @@ def main() -> int:
         errors.extend(dl.get("errors", []))
         if dl.get("subtitle_path"):
             try:
-                all_segments = parse_vtt(dl["subtitle_path"])
-                track_available = bool(all_segments)
-                track = dl.get("caption_track") or {}
-                transcript_source = (f"captions ({track.get('language', 'unknown')}, "
-                                     f"{track.get('kind', 'unknown')}, {track.get('provenance', 'unknown')})")
+                all_segments, track_available, transcript_source = _caption_evidence(
+                    dl["subtitle_path"], dl.get("caption_track") or {})
             except (OSError, ValueError) as exc:
                 errors.append(f"Caption parsing failed: {exc}")
 
@@ -208,6 +213,32 @@ def main() -> int:
             visual_error = f"Media unavailable: {exc}"
             errors.append(visual_error)
 
+    preview = None
+    preview_errors = []
+    if url_source and not video_path and youtube_video_id(args.source):
+        try:
+            print("[watch] yt-dlp failed; trying the public YouTube page preview…", file=sys.stderr)
+            preview_dir = Path(dl["run_dir"]) if dl.get("run_dir") else work / "download"
+            preview = fetch_youtube_preview(args.source, preview_dir, sub_lang=args.sub_lang or config["sub_lang"])
+        except SystemExit as exc:
+            preview_errors.append(f"YouTube preview fallback unavailable: {exc}")
+        if preview:
+            pinfo = preview.get("info") or {}
+            merged_info = dict(dl.get("info") or {})
+            for key in ("title", "uploader", "duration", "url"):
+                if pinfo.get(key) not in (None, ""):
+                    merged_info[key] = pinfo[key]
+            dl["info"] = merged_info
+            if not track_available and preview.get("subtitle_path"):
+                try:
+                    all_segments, track_available, transcript_source = _caption_evidence(
+                        preview["subtitle_path"], preview.get("caption_track") or {})
+                except (OSError, ValueError) as exc:
+                    preview_errors.append(f"YouTube preview caption parsing failed: {exc}")
+            if (preview.get("error") and not preview.get("storyboard")
+                    and (detail != "transcript" or cue_timestamps)):
+                preview_errors.append(f"YouTube preview unavailable: {preview['error']}")
+
     try:
         duration = float((dl.get("info") or {}).get("duration") or 0)
         if not math.isfinite(duration) or duration < 0:
@@ -223,6 +254,13 @@ def main() -> int:
             visual_error = f"Visuals/audio metadata unavailable: {exc}"
             errors.append(visual_error)
     full_duration = meta["duration_seconds"]
+    if full_duration <= 0 and preview:
+        try:
+            preview_duration = float((preview.get("info") or {}).get("duration") or 0)
+            if math.isfinite(preview_duration) and preview_duration > 0:
+                full_duration = preview_duration
+        except (TypeError, ValueError):
+            pass
     if full_duration > 0 and start_sec is not None and start_sec >= full_duration:
         raise SystemExit(f"--start {start_sec:.1f}s is past end of video ({full_duration:.1f}s)")
     effective_start = start_sec or 0.0
@@ -260,6 +298,34 @@ def main() -> int:
             errors.append(visual_error)
     elif video_path and not visual_error and (detail != "transcript" or cue_timestamps):
         visual_error = "No video stream; visual evidence is unavailable."
+    preview_frames_used = False
+    if (not video_path and preview and preview.get("storyboard")
+            and (detail != "transcript" or cue_timestamps)):
+        try:
+            print("[watch] extracting public YouTube storyboard preview frames…", file=sys.stderr)
+            only_cues = detail == "transcript"
+            common = dict(resolution=args.resolution, start_seconds=start_sec,
+                          end_seconds=effective_end or end_sec, duration_seconds=full_duration)
+            if cue_timestamps:
+                _, cue_frames, cue_meta = extract_storyboard(
+                    preview["storyboard"], work / "frames", fetch_sheet=fetch_youtube_storyboard_sheet,
+                    max_frames=max_frames, timestamps=cue_timestamps, only_timestamps=True, **common)
+                detail_budget = None if max_frames is None else max_frames - len(cue_frames)
+            if only_cues:
+                frame_meta = cue_meta
+            elif detail_budget != 0:
+                frames, _, frame_meta = extract_storyboard(
+                    preview["storyboard"], work / "frames", fetch_sheet=fetch_youtube_storyboard_sheet,
+                    max_frames=detail_budget, dedup=not args.no_dedup, **common)
+                target = frame_meta.get("budget_frames", target)
+            else:
+                frame_meta = {**(cue_meta or {}), "engine": "youtube-storyboard", "candidate_count": 0,
+                              "selected_count": 0, "fallback": True}
+            preview_frames_used = bool(frames or cue_frames)
+        except SystemExit as exc:
+            preview_errors.append(f"YouTube storyboard preview unavailable: {exc}")
+    if preview_errors and (preview is None or not preview_frames_used):
+        errors.extend(preview_errors)
     if cue_frames:
         frames = merge_frames(frames, cue_frames)
 
@@ -286,6 +352,9 @@ def main() -> int:
         transcript_state = "fallback disabled; no captions available"
     elif not track_available and video_path and not meta.get("has_audio"):
         transcript_state = "no audio stream" if not visual_error else "audio metadata unavailable"
+    if preview and not video_path and not track_available:
+        transcript_state = ("unavailable: storyboard preview has no audio" if preview_frames_used
+                            else "unavailable: no media downloaded")
 
     transcript_segments = filter_range(all_segments, start_sec, end_sec) if focused else all_segments
     transcript_text = format_transcript(transcript_segments)
@@ -320,6 +389,12 @@ def main() -> int:
         print(f"- **Resolution:** {meta['width']}x{meta['height']} ({meta.get('codec') or 'unknown codec'})")
     range_mode = "focused" if focused else "full"
     print(f"- **Detail:** {detail}")
+    if preview_frames_used:
+        interval = frame_meta.get("interval_seconds", 1)
+        print(
+            f"- **Preview fallback:** YouTube storyboard tiles {frame_meta.get('tile_width')}x{frame_meta.get('tile_height')}, "
+            f"one frame every {interval:g}s, no audio. Low-resolution preview, not the original media."
+        )
     detail_count = frame_meta.get("selected_count", 0)
     if detail != "transcript":
         cap_label = "unlimited" if detail_budget is None else str(detail_budget)
@@ -327,9 +402,10 @@ def main() -> int:
         fallback = " fallback" if frame_meta.get("fallback") else ""
         deduped = frame_meta.get("deduped_count", 0)
         dedup_note = f", {deduped} near-duplicate{'s' if deduped != 1 else ''} dropped" if deduped else ""
+        candidate_label = "storyboard frames" if engine == "youtube-storyboard" else "candidates"
         print(
             f"- **Frames:** {detail_count} selected from {frame_meta.get('candidate_count', detail_count)} "
-            f"candidates ({engine}{fallback}{dedup_note}, {range_mode} range, budget {target}, cap {cap_label})"
+            f"{candidate_label} ({engine}{fallback}{dedup_note}, {range_mode} range, budget {target}, cap {cap_label})"
         )
     elif not cue_frames:
         print("- **Frames:** skipped (transcript detail)")
@@ -356,6 +432,15 @@ def main() -> int:
             end = gap["end"] if gap["end"] is not None else full_duration
             print(f"  - {format_time(gap['start'])} → {format_time(end)}")
 
+    if preview_frames_used:
+        print()
+        print(
+            "> **Preview only:** YouTube refused the yt-dlp download from this network (bot check). "
+            "These frames come from YouTube's public storyboard preview: low resolution, about one frame "
+            f"every {frame_meta.get('interval_seconds', 1):g}s, and no audio. For full quality, audio, or a transcript, "
+            "upload the video file or use `--engine gemini` with `GEMINI_API_KEY`."
+        )
+
     if detail == "token-burner" and len(frames) > 250:
         print()
         print(
@@ -379,10 +464,16 @@ def main() -> int:
     if frames:
         print(f"Frames live at: `{work / 'frames'}`")
         print()
-        print(
-            "**Read each frame path below with the Read tool to view the image.** "
-            "Frames are in chronological order; `t=MM:SS` is the absolute timestamp in the source video."
-        )
+        if preview_frames_used:
+            print(
+                "**Read each frame path below with the Read tool to view the image.** "
+                "Frames are in chronological order; `t=MM:SS` is the approximate storyboard grid time in the source video."
+            )
+        else:
+            print(
+                "**Read each frame path below with the Read tool to view the image.** "
+                "Frames are in chronological order; `t=MM:SS` is the absolute timestamp in the source video."
+            )
         print()
         for frame in frames:
             print(
