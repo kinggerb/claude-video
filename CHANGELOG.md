@@ -2,6 +2,22 @@
 
 All notable changes to `/watch` are documented here.
 
+## [0.3.3] — 2026-12-30
+
+### Added
+- **YouTube preview fallback.** When yt-dlp is refused on a YouTube URL (for example, a bot check on a cloud IP), the local engine anonymously reads the public watch/shorts page for metadata, caption tracks, and the highest-resolution timed storyboard grid. Frames are labeled `youtube-storyboard`, with a `Preview fallback` line, the tile size/interval, and a `Preview only` warning. Reports make clear these are low-resolution previews with no audio, not the original media, and mark their times as approximate grid times.
+- `--timestamps` pins the nearest storyboard grids as cue frames in preview mode, reserving their share of the frame budget before detail frames.
+- YouTube public-page metadata (title, uploader, duration via the page or oEmbed) is kept in the report even when neither the media download nor the storyboard succeeds.
+
+### Changed
+- yt-dlp now receives installed Deno/Node runtimes automatically instead of warning that no supported JavaScript runtime exists on Node-only hosts.
+- Fatal YouTube bot-check/login errors now outrank the JavaScript-runtime warning in diagnostics, and the hint points to uploading the file or using the Gemini engine instead of only suggesting cookies.
+- Storyboard tiles are cropped in one ffmpeg run per sheet instead of one process per frame, and the preview URL builder/validator is shared instead of duplicated.
+
+### Fixed
+- A missing JS runtime warning no longer hides the real download error (such as a bot check) when both appear in yt-dlp output.
+- Truncated public-page, storyboard, or caption reads (`http.client.HTTPException`) become a bounded fallback error instead of a traceback.
+
 ## [0.3.2] — 2026-09-25
 
 ### Changed

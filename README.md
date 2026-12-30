@@ -180,7 +180,7 @@ Reopen the terminal and agent after installation so they can find the new tools.
 | Surface | What to know |
 |---|---|
 | **Claude Chat** | Not supported, including uploading `watch.skill` as a custom skill. |
-| **Cowork** (desktop or web) | Not supported. Cowork runs Watch in a cloud environment. The [Gemini engine](#choose-an-engine) can run there, but your `GEMINI_API_KEY` doesn't persist between tasks. The local engine can't fetch most URLs, because most sites block yt-dlp downloads from that environment. |
+| **Cowork** (desktop or web) | Not supported. Cowork runs Watch in a cloud environment. The [Gemini engine](#choose-an-engine) can run there, but your `GEMINI_API_KEY` doesn't persist between tasks. The local engine can't fetch most URLs, because most sites block yt-dlp downloads from that environment; blocked YouTube URLs may still produce metadata and a low-resolution storyboard preview. |
 | **Claude Code on the web** | Uses a cloud environment with its own setup and network settings. The interactive `/plugin` installer is unavailable there. The terminal walkthrough above is for local Claude Code. |
 | **ChatGPT/Codex browser surfaces** | Attaching `watch.skill` to a chat is not a local Codex installation. Use the Codex installer above; a public/workspace plugin listing is a separate distribution route. |
 
@@ -282,6 +282,8 @@ Authentication is opt-in:
 Use one cookie mechanism at a time, or save `WATCH_COOKIES_FILE` / `WATCH_COOKIES_FROM_BROWSER`. A cookie file is a read/write jar; yt-dlp may update it. Browser access can fail due to locked/encrypted stores, especially Chromium on Windows; Firefox is a possible alternative, not a guarantee. Watch never searches browser sessions automatically. Existing yt-dlp proxy, CA, runtime, and authentication configuration remains active when not explicitly overridden.
 
 Fresh download directories prevent stale files from a failed source being reused. Media must complete successfully and report its final path; partial and merge-component files are rejected. Successful captions survive download, decoding, or probe failures. Reports distinguish unavailable evidence, no speech, and failed cloud chunks with missing time intervals. A silent requested interval never triggers fallback just because its captions are outside the range.
+
+**Blocked YouTube downloads:** when yt-dlp is refused (for example, a bot check on a cloud IP), the local engine anonymously reads the public watch/shorts page. It can return metadata, caption tracks, and low-resolution storyboard preview frames (about one frame per second for Shorts, less often for long videos; no audio). Reports label this `youtube-storyboard` / `Preview fallback` and count it as partial evidence; frame times are approximate grid times, `--timestamps` pins the nearest grid frames, and `--fps` does not apply. For full quality, audio, or a transcript, upload the file or use the Gemini engine. The automatic runtime detection also passes an installed Deno or Node runtime to yt-dlp.
 
 Cloud uploads use a 24,000,000-byte file budget with multipart and actual chunk checks. Local WhisperX takes the whole extracted audio file. No automatic provider/client/cookie cycling is performed.
 

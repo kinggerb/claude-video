@@ -1,15 +1,15 @@
 ---
 name: watch
-description: Watch a video (URL or local path). Downloads with yt-dlp, extracts auto-scaled frames with ffmpeg, pulls the transcript from captions (or local WhisperX / cloud Whisper fallback), and hands the result to the agent so it can answer questions about what's in the video. With a Gemini API key, Google's agentic video model watches the full video instead.
+description: Watch a video (URL or local path). Downloads with yt-dlp, extracts auto-scaled frames with ffmpeg, pulls the transcript from captions (or local WhisperX / cloud Whisper fallback), and hands the result to the agent so it can answer questions about what's in the video. When yt-dlp is blocked on YouTube, the local engine falls back to the public storyboard preview and metadata. With a Gemini API key, Google's agentic video model watches the full video instead.
 license: MIT
 allowed-tools: Bash, Read, AskUserQuestion
 metadata:
-  version: "0.3.2"
+  version: "0.3.3"
 ---
 
 # /watch
 
-Run the bundled Python script. With the **gemini** engine (a `GEMINI_API_KEY` is configured) Google's video model watches the video and the report carries its timestamped answer for you to relay. With the **local** engine the script produces timestamped frames and a transcript; view the frames and answer from that evidence. Native captions come first; the chosen local or cloud backend is only a fallback. Transcript-only evidence cannot establish visual facts.
+Run the bundled Python script. With the **gemini** engine (a `GEMINI_API_KEY` is configured) Google's video model watches the video and the report carries its timestamped answer for you to relay. With the **local** engine the script produces timestamped frames and a transcript; view the frames and answer from that evidence. Native captions come first; the chosen local or cloud backend is only a fallback. Transcript-only evidence cannot establish visual facts. If yt-dlp is blocked on a YouTube URL, the local engine adds a clearly labeled public storyboard preview (low-resolution frames, no audio); this is partial evidence, not the original media.
 
 ## Resolve the skill and interpreter
 
@@ -133,6 +133,8 @@ Best accuracy is usually under 10 minutes. Long clips have sparse coverage under
 
 `efficient` uses keyframes and falls back to uniform sampling when they are too sparse, including intervals between keyframes. `balanced` and `token-burner` use scene changes, falling back on nearly static clips. A 16×16 RGB mean-difference pass removes near-duplicates; subtle code/text changes can still be missed, so use focus, larger frames, or `--no-dedup` where appropriate. Images are capped at 1998px tall. Image-token accounting depends on the host and model; do not promise a fixed cost.
 
+**YouTube preview fallback.** When yt-dlp fails on a YouTube URL, the local engine anonymously reads the public watch/shorts page for metadata, caption tracks, and the highest-resolution timed storyboard grid. The report marks these frames as `youtube-storyboard` and adds a `Preview fallback` line and a `Preview only` warning with the tile size and interval. These frames are low resolution (often about one frame per second for Shorts, less often for long videos), have nominal grid timestamps, and carry no audio. Treat them as partial visual evidence: view them for the visible story, state that they come from the storyboard preview, and do not present them as the full-fidelity video. `--timestamps` still pins the nearest storyboard grids as cue frames, reserving their budget before detail frames. `--fps` does not apply because the storyboard grid interval is fixed; use `--start`/`--end` to keep the frame count down. When the report says `Preview only`, give the user the full-evidence options: upload the video file, or use `--engine gemini` with `GEMINI_API_KEY`; on their own computer, an explicit cookie option may also help.
+
 For a presenter saying “look here,” “notice this,” or similar:
 
 1. Read the transcript and identify meaningful visual cues.
@@ -151,13 +153,14 @@ If a small-model transcript is nonsense, suggest the actual spoken-language hint
 
 Cloud fallbacks extract mono 16 kHz MP3 and upload within a conservative 24,000,000-byte file budget. Large files are chunked with source-time offsets restored; missing chunks appear in the final report. Provider errors do not justify automatic provider switching.
 
-For download failures, use the bounded original error and its diagnostic hint. A 403 has no generic fix, but first update yt-dlp with its owning package manager (e.g. `brew upgrade yt-dlp`, `pipx upgrade yt-dlp`) and retry once. Do not hardcode alternate clients, cycle cookies, or disable TLS verification. Preserve available captions when media/probing fails. For hosted environments, local uploads solve downloading only; cloud ASR and cold local-model setup still need permitted network access.
+For download failures, use the bounded original error and its diagnostic hint. A 403 has no generic fix, but first update yt-dlp with its owning package manager (e.g. `brew upgrade yt-dlp`, `pipx upgrade yt-dlp`) and retry once. Do not hardcode alternate clients, cycle cookies, or disable TLS verification. The script passes installed Deno or Node runtimes to yt-dlp automatically. On a YouTube bot check or login wall, do not retry with other player clients and never ask the user to paste cookies into chat: the automatic storyboard preview may still provide visual evidence and metadata. If it cannot, tell the user this network is blocked and ask for the video file, or offer the Gemini engine with a `GEMINI_API_KEY`. Preserve available captions when media/probing fails. For hosted environments, local uploads solve downloading only; cloud ASR and cold local-model setup still need permitted network access.
 
 For follow-ups, reuse evidence already viewed before rerunning. Remove only the disposable **Work dir** created by this invocation when no longer needed. Never delete the parent supplied with `--out-dir`, a user source file, the local venv, or model caches as routine cleanup.
 
 ## Security and runtime access
 
 - yt-dlp contacts the source service/CDNs for metadata, one selected caption track, and media; access may require explicitly configured authentication. A cookie file is a read/write jar.
+- When yt-dlp fails on a YouTube URL, the local engine anonymously fetches the public watch/shorts page and i.ytimg.com storyboard images for the preview fallback. It does not send watch cookie options, browser cookies, or API keys to that fallback.
 - With the Gemini engine, YouTube URLs are sent to Google and local or downloaded videos are uploaded to Google's Files API (generativelanguage.googleapis.com), then deleted after the answer; an upload that cannot be deleted expires within 48 hours. The key is sent only as a request header. The local engine never contacts Google.
 - FFmpeg/ffprobe run locally for probing, frames, and mono audio extraction.
 - With `whisperx` selected, audio never leaves the machine. First setup downloads packages and models from PyPI, Hugging Face, and GitHub, with uv/Python installers as needed. Pyannote telemetry is disabled. Warm caches allow offline inference; model libraries may still attempt cache/update network checks.
